@@ -74,7 +74,7 @@ class LongEpisodeProbeAndParityTests(unittest.TestCase):
               mock.patch("dubsync.core.alignment.ffmpeg_sample",
                          return_value=[(i * 2.516, i) for i in range(12)])):
             sample_video("ep.mkv", 3019.0, 2.516, hardware_accel="auto", video_codec="h264")
-        self.assertGreaterEqual(bench.call_args.kwargs["seconds"], 30.0)
+        self.assertGreaterEqual(bench.call_args.kwargs["seconds"], 20.0)
         self.assertTrue(bench.call_args.kwargs["skip_nonref"])
         verified = parity_verified_decoders(speeds, [cand])
         self.assertEqual(len(verified), 1)
@@ -165,6 +165,52 @@ class SkipNonRefAndNasGpuTests(unittest.TestCase):
         self.assertEqual({dev for _, _, dev in second_engines},
                          {"/dev/dri/renderD128", "/dev/dri/renderD129", None})
         self.assertTrue(multi.call_args_list[1].kwargs["skip_nonref"])
+
+    def test_hinted_long_h264_uses_single_fast_parity_window(self):
+        amd = DecoderCandidate("amd-vaapi@renderD129", "vaapi", "/dev/dri/renderD129")
+        intel = DecoderCandidate("intel-vaapi@renderD128", "vaapi", "/dev/dri/renderD128")
+        full_bench = {
+            "cpu": {"frames": 12, "samples_per_second": 40.0},
+            intel.key: {"frames": 12, "samples_per_second": 90.0,
+                        "frame_match_ratio": 1.0, "median_hamming_to_cpu": 0,
+                        "worst_window_speed_ratio": 2.25},
+        }
+        with (mock.patch("dubsync.core.alignment.gpu_decode_candidates", return_value=[amd, intel]),
+              mock.patch("dubsync.core.alignment.is_network_path", return_value=False),
+              mock.patch("dubsync.core.alignment.benchmark_decoder_candidates",
+                         return_value=full_bench) as bench,
+              mock.patch("dubsync.core.alignment.ffmpeg_sample",
+                         return_value=[(i * 1.5, i) for i in range(12)])):
+            sample_video("ep1.mkv", 3000.0, 1.5, hardware_accel="auto", video_codec="h264")
+            sample_video("ep2.mkv", 3000.0, 1.5, hardware_accel="auto", video_codec="h264")
+        self.assertEqual(len(bench.call_args_list[0].kwargs["probe_starts"]), 3)
+        self.assertEqual(bench.call_args_list[0].kwargs["seconds"], 20.0)
+        self.assertEqual(len(bench.call_args_list[1].kwargs["probe_starts"]), 1)
+        self.assertEqual(bench.call_args_list[1].kwargs["seconds"], 15.0)
+
+    def test_refinement_measure_audio_windows_orders_parallel_and_serializes_nas(self):
+        import numpy as np
+        from dubsync.core.refinement import _measure_audio_windows
+
+        def fake_extract(_ff, _path, _ord, ws, we, **_kw):
+            n = int(round((we - ws) * 8000))
+            return np.full(n, float(round(ws)), dtype=np.float32)
+
+        with (mock.patch("dubsync.core.refinement.is_network_path", return_value=False),
+              mock.patch("dubsync.core.refinement._cpu_count", return_value=8),
+              mock.patch("dubsync.core.refinement._extract_audio_window", side_effect=fake_extract)):
+            par_bufs, _w = _measure_audio_windows(
+                "ffmpeg", "a.mkv", "b.mkv", 0, 0, 1.0, 0.0, 600.0, 0.0, 600.0, 3.0,
+            )
+        with (mock.patch("dubsync.core.refinement.is_network_path", return_value=True),
+              mock.patch("dubsync.core.refinement._extract_audio_window", side_effect=fake_extract)):
+            seq_bufs, _w2 = _measure_audio_windows(
+                "ffmpeg", "a.mkv", "b.mkv", 0, 0, 1.0, 0.0, 600.0, 0.0, 600.0, 3.0,
+            )
+        self.assertEqual(len(par_bufs), 9)
+        self.assertEqual([b["t_src"] for b in par_bufs], [b["t_src"] for b in seq_bufs])
+        self.assertTrue(all(a < b for a, b in zip([x["t_src"] for x in par_bufs],
+                                                  [x["t_src"] for x in par_bufs[1:]])))
 
 
 @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg erforderlich")
