@@ -8,9 +8,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from dubsync.core.alignment import _GPU_HINTS, perceptual_hash, sample_video
+from dubsync.core.alignment import (_GPU_HINTS, _MULTI_ENGINE_PROFILES,
+                                     perceptual_hash, sample_video)
 from dubsync.core.ffmpeg_sampling import (
     DecoderCandidate,
+    SamplingBackendError,
     _capture_command,
     _vaapi_subprocess_env,
     ffmpeg_sample,
@@ -72,10 +74,97 @@ class LongEpisodeProbeAndParityTests(unittest.TestCase):
               mock.patch("dubsync.core.alignment.ffmpeg_sample",
                          return_value=[(i * 2.516, i) for i in range(12)])):
             sample_video("ep.mkv", 3019.0, 2.516, hardware_accel="auto", video_codec="h264")
-        self.assertGreaterEqual(bench.call_args.kwargs["seconds"], 60.0)
+        self.assertGreaterEqual(bench.call_args.kwargs["seconds"], 30.0)
+        self.assertTrue(bench.call_args.kwargs["skip_nonref"])
         verified = parity_verified_decoders(speeds, [cand])
         self.assertEqual(len(verified), 1)
         self.assertEqual(verified[0][1], cand)
+
+
+class SkipNonRefAndNasGpuTests(unittest.TestCase):
+    def setUp(self):
+        _GPU_HINTS.clear()
+        _MULTI_ENGINE_PROFILES.clear()
+        self.addCleanup(_GPU_HINTS.clear)
+        self.addCleanup(_MULTI_ENGINE_PROFILES.clear)
+
+    def test_capture_command_adds_skip_frame_noref_before_input(self):
+        with (mock.patch("dubsync.core.ffmpeg_sampling.shutil.which", return_value="/usr/bin/ffmpeg"),
+              mock.patch("dubsync.core.ffmpeg_sampling.ffmpeg_hardware_accels",
+                         return_value=frozenset())):
+            exact_cmd = _capture_command("movie.mkv", 1.0, 20, None, None)
+            fast_cmd = _capture_command("movie.mkv", 1.0, 20, None, None, skip_nonref=True)
+        self.assertNotIn("-skip_frame", exact_cmd)
+        self.assertIn("-skip_frame", fast_cmd)
+        skip_idx = fast_cmd.index("-skip_frame")
+        self.assertEqual(fast_cmd[skip_idx + 1], "noref")
+        self.assertLess(skip_idx, fast_cmd.index("-i"))
+
+    def test_sample_video_enables_skip_nonref_only_for_long_videos(self):
+        with (mock.patch("dubsync.core.alignment.gpu_decode_candidates", return_value=[]),
+              mock.patch("dubsync.core.alignment.ffmpeg_sample",
+                         return_value=[(i * 1.0, i) for i in range(12)]) as ff):
+            sample_video("short.mkv", 60.0, 1.0, hardware_accel="auto", video_codec="h264")
+            self.assertFalse(ff.call_args.kwargs["skip_nonref"])
+            sample_video("long.mkv", 600.0, 1.0, hardware_accel="auto", video_codec="h264")
+            self.assertTrue(ff.call_args.kwargs["skip_nonref"])
+
+    def test_nas_long_h264_uses_intel_gpu_without_benchmark_and_falls_back_to_cpu(self):
+        amd = DecoderCandidate("amd-vaapi@renderD129", "vaapi", "/dev/dri/renderD129")
+        intel = DecoderCandidate("intel-vaapi@renderD128", "vaapi", "/dev/dri/renderD128")
+        with (mock.patch("dubsync.core.alignment.gpu_decode_candidates", return_value=[amd, intel]),
+              mock.patch("dubsync.core.alignment.is_network_path", return_value=True),
+              mock.patch("dubsync.core.alignment.benchmark_decoder_candidates") as bench,
+              mock.patch("dubsync.core.alignment.ffmpeg_sample", side_effect=[
+                  SamplingBackendError("VAAPI unsupported"),
+                  [(i * 1.0, i) for i in range(12)],
+              ]) as ff):
+            result = sample_video("/mnt/nas/ep.mkv", 1200.0, 1.0,
+                                  hardware_accel="auto", video_codec="h264")
+        self.assertEqual(len(result), 12)
+        bench.assert_not_called()
+        self.assertEqual([c.kwargs["device"] for c in ff.call_args_list],
+                         ["/dev/dri/renderD128", None])
+        self.assertEqual([c.kwargs["skip_nonref"] for c in ff.call_args_list],
+                         [True, True])
+
+    def test_multi_engine_profile_keeps_secondary_gpu_when_hinted(self):
+        amd = DecoderCandidate("amd-vaapi@renderD129", "vaapi", "/dev/dri/renderD129")
+        intel = DecoderCandidate("intel-vaapi@renderD128", "vaapi", "/dev/dri/renderD128")
+        full_bench = {
+            "cpu": {"frames": 12, "samples_per_second": 40.0},
+            intel.key: {"frames": 12, "samples_per_second": 90.0,
+                        "frame_match_ratio": 1.0, "median_hamming_to_cpu": 0,
+                        "worst_window_speed_ratio": 2.25},
+            amd.key: {"frames": 12, "samples_per_second": 35.0,
+                      "frame_match_ratio": 1.0, "median_hamming_to_cpu": 0,
+                      "worst_window_speed_ratio": 0.88},
+        }
+        hinted_bench = {
+            "cpu": {"frames": 12, "samples_per_second": 40.0},
+            intel.key: {"frames": 12, "samples_per_second": 92.0,
+                        "frame_match_ratio": 1.0, "median_hamming_to_cpu": 0,
+                        "worst_window_speed_ratio": 2.30},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            big = Path(td) / "ep.mkv"
+            big.write_bytes(b"\0" * 1_000_001)
+            with (mock.patch("dubsync.core.alignment.gpu_decode_candidates", return_value=[amd, intel]),
+                  mock.patch("dubsync.core.alignment.is_network_path", return_value=False),
+                  mock.patch("dubsync.core.alignment.available_memory_gib", return_value=8.0),
+                  mock.patch("dubsync.core.alignment.benchmark_decoder_candidates",
+                             side_effect=[full_bench, hinted_bench]) as bench,
+                  mock.patch("dubsync.core.alignment.ffmpeg_sample_multi_engine",
+                             return_value=[(i * 1.0, i) for i in range(12)]) as multi):
+                sample_video(str(big), 600.0, 1.0, hardware_accel="auto", video_codec="h264")
+                sample_video(str(big), 600.0, 1.0, hardware_accel="auto", video_codec="h264")
+        self.assertEqual(bench.call_args_list[0].kwargs["candidates"], [amd, intel])
+        self.assertEqual(bench.call_args_list[1].kwargs["candidates"], [intel])
+        self.assertEqual(multi.call_count, 2)
+        second_engines = multi.call_args_list[1].args[4]
+        self.assertEqual({dev for _, _, dev in second_engines},
+                         {"/dev/dri/renderD128", "/dev/dri/renderD129", None})
+        self.assertTrue(multi.call_args_list[1].kwargs["skip_nonref"])
 
 
 @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg erforderlich")

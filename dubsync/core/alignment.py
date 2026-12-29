@@ -39,6 +39,8 @@ _BYTE_POPCOUNT = np.fromiter((value.bit_count() for value in range(256)), dtype=
 # video still runs a fresh CPU/GPU frame comparison before hardware is used.
 _GPU_HINT_LOCK = threading.Lock()
 _GPU_HINTS: dict[tuple[str, tuple[str, ...]], tuple[str, int]] = {}
+_MULTI_ENGINE_PROFILES: dict[tuple[str, tuple[str, ...]], tuple[dict[str, float], int]] = {}
+_NAS_GPU_CODECS = frozenset({"h264", "hevc", "h265", "vp9", "av1"})
 
 
 def _gpu_candidates_for_codec(codec: str | None, candidates):
@@ -52,10 +54,20 @@ def _gpu_candidates_for_codec(codec: str | None, candidates):
         winner, uses = hint
         if uses >= 6:
             _GPU_HINTS.pop(key, None)  # Full adapter comparison periodically.
+            _MULTI_ENGINE_PROFILES.pop(key, None)
             return candidates, False
         _GPU_HINTS[key] = (winner, uses + 1)
     preferred = [candidate for candidate in candidates if candidate.key == winner]
     return preferred or candidates, bool(preferred)
+
+
+def _peek_gpu_hint(codec: str | None, candidates) -> str | None:
+    if not codec or not candidates:
+        return None
+    key = (codec.lower(), tuple(candidate.key for candidate in candidates))
+    with _GPU_HINT_LOCK:
+        hint = _GPU_HINTS.get(key)
+        return hint[0] if hint is not None else None
 
 
 def _remember_gpu_candidate(codec: str | None, candidates, winner: str | None):
@@ -65,10 +77,62 @@ def _remember_gpu_candidate(codec: str | None, candidates, winner: str | None):
     with _GPU_HINT_LOCK:
         if winner is None:
             _GPU_HINTS.pop(key, None)
+            _MULTI_ENGINE_PROFILES.pop(key, None)
         else:
             if len(_GPU_HINTS) >= 32:
                 _GPU_HINTS.pop(next(iter(_GPU_HINTS)))
             _GPU_HINTS[key] = (winner, 0)
+
+
+def _remember_multi_engine_profile(codec: str | None, candidates,
+                                   verified_gpus: list[tuple[float, object]] | None):
+    if not codec or not candidates:
+        return
+    key = (codec.lower(), tuple(candidate.key for candidate in candidates))
+    with _GPU_HINT_LOCK:
+        if not verified_gpus:
+            _MULTI_ENGINE_PROFILES.pop(key, None)
+            return
+        if len(_MULTI_ENGINE_PROFILES) >= 32:
+            _MULTI_ENGINE_PROFILES.pop(next(iter(_MULTI_ENGINE_PROFILES)))
+        speeds = {gpu.key: float(speed) for speed, gpu in verified_gpus}
+        _MULTI_ENGINE_PROFILES[key] = (speeds, 0)
+
+
+def _cached_multi_engine_speeds(codec: str | None, candidates) -> dict[str, float]:
+    if not codec or not candidates:
+        return {}
+    key = (codec.lower(), tuple(candidate.key for candidate in candidates))
+    with _GPU_HINT_LOCK:
+        entry = _MULTI_ENGINE_PROFILES.get(key)
+        if entry is None:
+            return {}
+        speeds, uses = entry
+        if uses >= 6:
+            _MULTI_ENGINE_PROFILES.pop(key, None)
+            return {}
+        _MULTI_ENGINE_PROFILES[key] = (speeds, uses + 1)
+        return dict(speeds)
+
+
+def _preferred_nas_candidate(candidates, hinted_key: str | None):
+    if hinted_key:
+        for candidate in candidates:
+            if candidate.key == hinted_key:
+                return candidate
+    for candidate in candidates:
+        if "intel" in candidate.key.lower():
+            return candidate
+    return candidates[0] if candidates else None
+
+
+def _default_engine_speed(candidate) -> float:
+    name = candidate.key.lower()
+    if "intel" in name:
+        return 150.0
+    if "amd" in name:
+        return 65.0
+    return 90.0
 
 
 class AlignmentError(RuntimeError):
@@ -166,6 +230,12 @@ def sample_video(path: str, duration: float, interval: float = 0.5,
         # OpenCV's full-frame grab/retrieve path is the final compatibility
         # fallback, not the normal CPU path for automatic mode.
         use_ffmpeg = True
+        fast_skip = duration >= 180.0 and interval >= 0.5
+        candidates = []
+        measured_candidates = []
+        network_source = False
+        nas_multi_engines: list[tuple[float, str | None, str | None]] = []
+        nas_engine_labels: list[str] = []
         try:
             if mode == "auto":
                 candidates = gpu_decode_candidates()
@@ -177,7 +247,7 @@ def sample_video(path: str, duration: float, interval: float = 0.5,
                                  (video_codec or "").lower() in {"h264", "hevc", "h265"})
                     # On fast desktop CPUs, 6-12s of 720p H.264 finishes in ~240ms,
                     # so VAAPI context init dominates short probe timings.
-                    min_probe = 60.0 if long_h26x else interval * 5.0
+                    min_probe = 30.0 if long_h26x else interval * 5.0
                     probe_starts = ((0.0, duration * .48, duration * .80)
                                     if long_h26x else (0.0,))
                     max_probe = max(base_probe, duration * (0.18 if long_h26x else 0.45))
@@ -195,6 +265,7 @@ def sample_video(path: str, duration: float, interval: float = 0.5,
                         "seconds": probe_seconds,
                         "probe_starts": probe_starts,
                         "decode_threads": decode_threads,
+                        "skip_nonref": fast_skip,
                     }
                     if multi_eligible:
                         bench_kwargs["min_speed_ratio"] = 0.30
@@ -212,8 +283,39 @@ def sample_video(path: str, duration: float, interval: float = 0.5,
                         _remember_gpu_candidate(video_codec, candidates, None)
                     elif progress:
                         progress(f"{side}: Kein geprüfter GPU-Decoder schneller – FFmpeg-CPU", 0, 0)
-                elif candidates and network_source and progress:
-                    progress(f"{side}: NAS-Quelle – mehrfaches Einlesen für GPU-Benchmarks vermieden", 0, 0)
+                elif candidates and network_source:
+                    hinted_key = _peek_gpu_hint(video_codec, candidates)
+                    codec_ok = (video_codec or "").lower() in _NAS_GPU_CODECS and duration >= 180.0
+                    if hinted_key is not None or codec_ok:
+                        nas_primary = _preferred_nas_candidate(candidates, hinted_key)
+                        if nas_primary is not None:
+                            selected_gpu = nas_primary.accel
+                            gpu_device = nas_primary.device
+                            selected_candidate = nas_primary.key
+                        free_gib = available_memory_gib()
+                        nas_multi_ok = (
+                            duration >= 180.0
+                            and int(duration / interval) >= 40
+                            and (free_gib is None or free_gib >= 2.0)
+                            and os.path.isfile(path)
+                            and Path(path).stat().st_size >= 1_000_000
+                        )
+                        if nas_multi_ok:
+                            cached_speeds = _cached_multi_engine_speeds(video_codec, candidates)
+                            ordered = [nas_primary] + [c for c in candidates if c != nas_primary]
+                            chosen = ordered[:2]
+                            nas_multi_engines = [
+                                (cached_speeds.get(c.key, _default_engine_speed(c)), c.accel, c.device)
+                                for c in chosen
+                            ]
+                            nas_multi_engines.append((60.0, None, None))
+                            nas_engine_labels = [c.key for c in chosen] + ["cpu"]
+                            if progress:
+                                progress(f"{side}: NAS-Quelle – GPU-Beschleunigung ({' + '.join(nas_engine_labels)}) ohne Benchmark", 0, 0)
+                        elif progress and selected_candidate:
+                            progress(f"{side}: NAS-Quelle – GPU {selected_candidate} direkt ohne Benchmark", 0, 0)
+                    elif progress:
+                        progress(f"{side}: NAS-Quelle – mehrfaches Einlesen für GPU-Benchmarks vermieden", 0, 0)
             else:
                 selected_gpu = None if mode == "ffmpeg" else {
                     "d3d11": "d3d11va", "amd-vaapi": "vaapi", "intel-vaapi": "vaapi"}.get(mode, mode)
@@ -230,9 +332,18 @@ def sample_video(path: str, duration: float, interval: float = 0.5,
                     if (mode == "auto" and benchmark is not None and not network_source)
                     else []
                 )
+                if mode == "auto" and benchmark is not None and not network_source and not hinted:
+                    _remember_multi_engine_profile(video_codec, candidates, verified_gpus)
+                if mode == "auto" and not network_source and hinted and verified_gpus:
+                    cached_speeds = _cached_multi_engine_speeds(video_codec, candidates)
+                    seen_keys = {gpu.key for _, gpu in verified_gpus}
+                    for candidate in candidates:
+                        if candidate.key in cached_speeds and candidate.key not in seen_keys:
+                            verified_gpus.append((cached_speeds[candidate.key], candidate))
+                    verified_gpus.sort(key=lambda item: item[0], reverse=True)
                 cpu_speed = float(benchmark.get("cpu", {}).get("samples_per_second", 0)) if benchmark else 0.0
-                free_gib = available_memory_gib() if verified_gpus else None
-                use_multi_engine = (
+                free_gib = available_memory_gib() if (verified_gpus and not network_source) else None
+                use_local_multi = (
                     mode == "auto"
                     and not network_source
                     and bool(verified_gpus)
@@ -243,7 +354,9 @@ def sample_video(path: str, duration: float, interval: float = 0.5,
                     and os.path.isfile(path)
                     and Path(path).stat().st_size >= 1_000_000
                 )
-                if use_multi_engine:
+                use_multi_engine = use_local_multi or bool(nas_multi_engines)
+                engines: list[tuple[float, str | None, str | None]] = []
+                if use_local_multi:
                     chosen_gpus = verified_gpus[:2]
                     engines = [(speed, gpu.accel, gpu.device) for speed, gpu in chosen_gpus]
                     engines.append((cpu_speed, None, None))
@@ -254,6 +367,9 @@ def sample_video(path: str, duration: float, interval: float = 0.5,
                         gpu_device = chosen_gpus[0][1].device
                     if progress:
                         progress(f"{side}: Parallel-Decoding ({' + '.join(multi_engine_decoders)})", 0, 0)
+                elif nas_multi_engines:
+                    engines = nas_multi_engines
+                    multi_engine_decoders = nas_engine_labels
                 elif progress:
                     detail = (f"GPU {selected_candidate or selected_gpu.upper()} angefordert"
                               if selected_gpu else "CPU über FFmpeg")
@@ -264,12 +380,13 @@ def sample_video(path: str, duration: float, interval: float = 0.5,
                         hashes = ffmpeg_sample_multi_engine(
                             path, duration, interval, perceptual_hash, engines,
                             cancel_event=cancel_event, progress=progress, side=side,
-                            decode_threads=decode_threads,
+                            decode_threads=decode_threads, skip_nonref=fast_skip,
                         )
                     else:
                         hashes = ffmpeg_sample(path, duration, interval, perceptual_hash,
                                                accel=selected_gpu, device=gpu_device, cancel_event=cancel_event,
-                                               progress=progress, side=side, decode_threads=decode_threads)
+                                               progress=progress, side=side, decode_threads=decode_threads,
+                                               skip_nonref=fast_skip)
                 except SamplingBackendError as gpu_exc:
                     if (mode != "auto" or selected_gpu is None or
                             (cancel_event is not None and cancel_event.is_set())):
@@ -290,7 +407,8 @@ def sample_video(path: str, duration: float, interval: float = 0.5,
                     multi_engine_decoders = None
                     hashes = ffmpeg_sample(path, duration, interval, perceptual_hash,
                                            accel=None, device=None, cancel_event=cancel_event,
-                                           progress=progress, side=side, decode_threads=decode_threads)
+                                           progress=progress, side=side, decode_threads=decode_threads,
+                                           skip_nonref=fast_skip)
                 decode_seconds = time.monotonic() - decode_started
                 samples = [FrameSample(timestamp, phash) for timestamp, phash in hashes]
                 if diagnostic is not None:
@@ -589,7 +707,10 @@ def _sample_video_pair(source_path: str, target_path: str,
         return key, samples, time.monotonic() - began
 
     if workers == 1:
-        for task in tasks:
+        ordered_tasks = list(tasks)
+        if is_network_path(source_path) and not is_network_path(target_path):
+            ordered_tasks = [tasks[1], tasks[0]]
+        for task in ordered_tasks:
             key, samples, elapsed = run(task)
             results[key], timings[key] = samples, elapsed
     else:

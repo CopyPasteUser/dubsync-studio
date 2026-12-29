@@ -276,7 +276,9 @@ def export_multilingual(
                     f"-disposition:s:{master_info.subtitle_streams}", "0"]
     for index in range(len(selected)):
         output_audio_index = master_audio_count + index
-        command += [f"-c:a:{output_audio_index}", "aac", f"-b:a:{output_audio_index}", f"{audio_bitrate_kbps}k"]
+        command += [f"-c:a:{output_audio_index}", "aac",
+                    f"-aac_coder:a:{output_audio_index}", "fast",
+                    f"-b:a:{output_audio_index}", f"{audio_bitrate_kbps}k"]
     command += metadata_args
     command += ["-disposition:a:0", "default"]
     command += ["-max_interleave_delta", "0", "-f", "matroska", str(temporary)]
