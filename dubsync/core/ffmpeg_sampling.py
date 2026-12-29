@@ -175,7 +175,8 @@ def _capture_command(path: str, interval: float, max_frames: int,
                      accel: str | None, limit_seconds: float | None,
                      device: str | None = None,
                      decode_threads: int | None = None,
-                     start_seconds: float = 0.0) -> list[str]:
+                     start_seconds: float = 0.0,
+                     skip_nonref: bool = False) -> list[str]:
     binary = shutil.which("ffmpeg")
     if binary is None:
         raise SamplingBackendError("FFmpeg ist nicht installiert.")
@@ -206,6 +207,8 @@ def _capture_command(path: str, interval: float, max_frames: int,
     # Avoid decoding with the host's full CPU count inside a small cgroup or
     # affinity-restricted session, including explicit thread requests.
     command += ["-threads", str(max(1, min(_cpu_count(), threads)))]
+    if skip_nonref:
+        command += ["-skip_frame", "noref"]
     if start_seconds:
         command += ["-ss", f"{start_seconds:.3f}"]
     command += ["-i", path]
@@ -236,7 +239,8 @@ def ffmpeg_sample(path: str, duration: float, interval: float,
                   cancel_event=None, progress=None, side: str = "Video",
                   stall_timeout: float = 90.0,
                   decode_threads: int | None = None,
-                  start_seconds: float = 0.0) -> list[tuple[float, int]]:
+                  start_seconds: float = 0.0,
+                  skip_nonref: bool = False) -> list[tuple[float, int]]:
     """Return complete samples or raise; seeked benchmark timestamps are window-relative."""
     import numpy as np
     if (interval <= 0 or duration <= 0 or not math.isfinite(interval) or not math.isfinite(duration)
@@ -248,7 +252,8 @@ def ffmpeg_sample(path: str, duration: float, interval: float,
     effective_duration = min(remaining, limit_seconds) if limit_seconds is not None else remaining
     max_frames = min(12000, max(4, int(math.ceil(effective_duration / interval)) + 2))
     command = _capture_command(path, interval, max_frames, accel, limit_seconds,
-                               device, decode_threads, start_seconds)
+                               device, decode_threads, start_seconds,
+                               skip_nonref=skip_nonref)
     collected: list[tuple[float, int]] = []
     chunks: queue.Queue[tuple[str, bytes | BaseException | None]] = queue.Queue(maxsize=2)
     stop_reader = threading.Event()
@@ -364,7 +369,8 @@ def benchmark_decoder_candidates(path: str, duration: float, interval: float,
                                  seconds: float = 8.0,
                                  probe_starts: tuple[float, ...] = (0.0,),
                                  decode_threads: int | None = None,
-                                 min_speed_ratio: float = 0.90
+                                 min_speed_ratio: float = 0.90,
+                                 skip_nonref: bool = False
                                  ) -> dict[str, dict[str, float | int | str]]:
     """Compare CPU and every GPU on identical frames, without repeating CPU work.
 
@@ -392,7 +398,8 @@ def benchmark_decoder_candidates(path: str, duration: float, interval: float,
                                device=candidate.device if candidate else None,
                                start_seconds=start, limit_seconds=min(seconds, duration - start),
                                cancel_event=cancel_event, stall_timeout=15.0,
-                               decode_threads=decode_threads)
+                               decode_threads=decode_threads,
+                               skip_nonref=skip_nonref)
         elapsed = max(0.001, time.monotonic() - started)
         if len(frames) < 4:
             raise SamplingBackendError("Zu wenige Bilder für den Decodervergleich.")
@@ -505,6 +512,7 @@ def ffmpeg_sample_multi_engine(
     *,
     cancel_event=None, progress=None, side: str = "Video",
     stall_timeout: float = 90.0, decode_threads: int | None = None,
+    skip_nonref: bool = False,
 ) -> list[tuple[float, int]]:
     """Decode contiguous sample-grid slices across multiple CPU/GPU engines in parallel."""
     if len(engines) < 2:
@@ -512,7 +520,7 @@ def ffmpeg_sample_multi_engine(
         return ffmpeg_sample(path, duration, interval, fingerprint,
                              accel=accel, device=device, cancel_event=cancel_event,
                              progress=progress, side=side, stall_timeout=stall_timeout,
-                             decode_threads=decode_threads)
+                             decode_threads=decode_threads, skip_nonref=skip_nonref)
     n_total = max(1, int(math.ceil(duration / interval)))
     active = list(engines)
     while len(active) >= 2 and n_total < 10 * len(active):
@@ -523,7 +531,7 @@ def ffmpeg_sample_multi_engine(
                              accel=active[0][1], device=active[0][2],
                              cancel_event=cancel_event, progress=progress,
                              side=side, stall_timeout=stall_timeout,
-                             decode_threads=decode_threads)
+                             decode_threads=decode_threads, skip_nonref=skip_nonref)
 
     weights = [max(0.1, float(speed)) for speed, _, _ in active]
     total_w = sum(weights)
@@ -589,6 +597,7 @@ def ffmpeg_sample_multi_engine(
                 limit_seconds=limit_s, cancel_event=stop,
                 progress=on_prog if progress else None, side=side,
                 stall_timeout=stall_timeout, decode_threads=threads,
+                skip_nonref=skip_nonref,
             )
         except SamplingBackendError:
             if accel is None or stop.is_set():
@@ -599,7 +608,7 @@ def ffmpeg_sample_multi_engine(
                 accel=None, device=None, start_seconds=start_s,
                 limit_seconds=limit_s, cancel_event=stop,
                 progress=None, side=side, stall_timeout=stall_timeout,
-                decode_threads=cpu_threads,
+                decode_threads=cpu_threads, skip_nonref=skip_nonref,
             )
         if not is_last:
             frames = frames[:expected]

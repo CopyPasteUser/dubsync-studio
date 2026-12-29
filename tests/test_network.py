@@ -32,6 +32,18 @@ class NetworkMountTests(unittest.TestCase):
         self.assertTrue(is_network_path(r"\\server\share\episode.mkv"))
         self.assertTrue(is_network_path("//server/share/episode.mkv"))
 
+    def test_symlinked_mount_prefix_matches_real_mountpoint(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            real_mount = base / "var" / "mnt" / "nas"
+            real_mount.mkdir(parents=True)
+            link_root = base / "mnt"
+            link_root.symlink_to(base / "var" / "mnt")
+            mounts = [{"source": "//nas/medien", "mountpoint": str(real_mount), "filesystem": "cifs"}]
+            matched = network_mount_for_path(str(link_root / "nas" / "ep.mkv"), mounts)
+            self.assertIsNotNone(matched)
+            self.assertEqual(matched["source"], "//nas/medien")
+
 
 class QuickFingerprintTests(unittest.TestCase):
     def test_fingerprint_is_stable_cached_and_invalidated_by_file_signature(self):

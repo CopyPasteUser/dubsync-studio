@@ -42,17 +42,27 @@ def network_mounts(mount_table: str | os.PathLike[str] = "/proc/self/mounts") ->
 def network_mount_for_path(path: str | os.PathLike[str], mounts: Iterable[dict[str, str]] | None = None) -> dict[str, str] | None:
     """Return the deepest network mount containing a path, if any."""
     target = os.path.abspath(os.path.expanduser(os.fspath(path)))
+    targets = [target]
+    try:
+        real = os.path.realpath(target)
+        if real != target:
+            targets.append(real)
+    except OSError:
+        pass
     candidates = list(mounts) if mounts is not None else network_mounts()
     best: dict[str, str] | None = None
     best_len = -1
     for row in candidates:
         mountpoint = os.path.abspath(row.get("mountpoint", "/"))
-        try:
-            if os.path.commonpath((target, mountpoint)) != mountpoint:
+        matched = False
+        for candidate_target in targets:
+            try:
+                if os.path.commonpath((candidate_target, mountpoint)) == mountpoint:
+                    matched = True
+                    break
+            except (ValueError, OSError):
                 continue
-        except (ValueError, OSError):
-            continue
-        if len(mountpoint) > best_len:
+        if matched and len(mountpoint) > best_len:
             best, best_len = row, len(mountpoint)
     return dict(best) if best else None
 
