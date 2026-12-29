@@ -19,16 +19,18 @@ from .models import (AlignmentResult, Anchor, MediaInfo,
 from .alignment_diagnostics import AlignmentDiagnostic
 from .piecewise import detect_piecewise
 from .probe import probe_media
+from .refinement import refine_alignment
 from .ffmpeg_sampling import (SamplingBackendError, ffmpeg_sample,
+                              ffmpeg_sample_multi_engine,
                               benchmark_decoder_candidates,
                               gpu_decode_candidates, vaapi_render_device,
-                              choose_verified_decoder)
+                              choose_verified_decoder, parity_verified_decoders)
 from .frame_cache import FrameSampleCache, source_identity
 from .network import is_network_path
 from .native_match import (native_best_affine, native_feature_candidates,
                            native_offset_candidates, native_pairs,
                            prepare_native_offset_verifier)
-from .performance import sampling_worker_policy, system_specs
+from .performance import available_memory_gib, sampling_worker_policy, system_specs
 
 Progress = Callable[[str, int, int], None]
 _BYTE_POPCOUNT = np.fromiter((value.bit_count() for value in range(256)), dtype=np.uint8)
@@ -159,6 +161,7 @@ def sample_video(path: str, duration: float, interval: float = 0.5,
         selected_candidate = None
         gpu_device = None
         hinted = False
+        multi_engine_decoders: list[str] | None = None
         # The FFmpeg CPU stream scales to 32x32 before crossing into Python;
         # OpenCV's full-frame grab/retrieve path is the final compatibility
         # fallback, not the normal CPU path for automatic mode.
@@ -169,17 +172,34 @@ def sample_video(path: str, duration: float, interval: float = 0.5,
                 network_source = is_network_path(path) if candidates and duration >= 45 else False
                 if candidates and duration >= 45 and not network_source:
                     measured_candidates, hinted = _gpu_candidates_for_codec(video_codec, candidates)
-                    probe_seconds = 6.0 if len(measured_candidates) > 1 else 8.0
+                    base_probe = 6.0 if len(measured_candidates) > 1 else 8.0
                     long_h26x = (duration >= 900 and
                                  (video_codec or "").lower() in {"h264", "hevc", "h265"})
+                    # On fast desktop CPUs, 6-12s of 720p H.264 finishes in ~240ms,
+                    # so VAAPI context init dominates short probe timings.
+                    min_probe = 60.0 if long_h26x else interval * 5.0
                     probe_starts = ((0.0, duration * .48, duration * .80)
                                     if long_h26x else (0.0,))
+                    max_probe = max(base_probe, duration * (0.18 if long_h26x else 0.45))
+                    probe_seconds = min(max_probe, max(base_probe, min_probe))
                     probe_started = time.monotonic()
+                    multi_eligible = (
+                        duration >= 180.0
+                        and int(duration / interval) >= 40
+                        and os.path.isfile(path)
+                        and Path(path).stat().st_size >= 1_000_000
+                    )
+                    bench_kwargs: dict = {
+                        "candidates": measured_candidates,
+                        "cancel_event": cancel_event,
+                        "seconds": probe_seconds,
+                        "probe_starts": probe_starts,
+                        "decode_threads": decode_threads,
+                    }
+                    if multi_eligible:
+                        bench_kwargs["min_speed_ratio"] = 0.30
                     benchmark = benchmark_decoder_candidates(
-                        path, duration, interval, perceptual_hash,
-                        candidates=measured_candidates, cancel_event=cancel_event,
-                        seconds=probe_seconds, probe_starts=probe_starts,
-                        decode_threads=decode_threads)
+                        path, duration, interval, perceptual_hash, **bench_kwargs)
                     gpu_probe_seconds = time.monotonic() - probe_started
                     winner = choose_verified_decoder(benchmark, measured_candidates)
                     if winner is not None:
@@ -205,15 +225,51 @@ def sample_video(path: str, duration: float, interval: float = 0.5,
                 elif selected_gpu == "vaapi":
                     gpu_device = vaapi_render_device()
             if use_ffmpeg:
-                if progress:
+                verified_gpus = (
+                    parity_verified_decoders(benchmark, measured_candidates)
+                    if (mode == "auto" and benchmark is not None and not network_source)
+                    else []
+                )
+                cpu_speed = float(benchmark.get("cpu", {}).get("samples_per_second", 0)) if benchmark else 0.0
+                free_gib = available_memory_gib() if verified_gpus else None
+                use_multi_engine = (
+                    mode == "auto"
+                    and not network_source
+                    and bool(verified_gpus)
+                    and cpu_speed > 0
+                    and duration >= 180.0
+                    and int(duration / interval) >= 40
+                    and (free_gib is None or free_gib >= 2.0)
+                    and os.path.isfile(path)
+                    and Path(path).stat().st_size >= 1_000_000
+                )
+                if use_multi_engine:
+                    chosen_gpus = verified_gpus[:2]
+                    engines = [(speed, gpu.accel, gpu.device) for speed, gpu in chosen_gpus]
+                    engines.append((cpu_speed, None, None))
+                    multi_engine_decoders = [gpu.key for _, gpu in chosen_gpus] + ["cpu"]
+                    if selected_gpu is None:
+                        selected_gpu = chosen_gpus[0][1].accel
+                        selected_candidate = chosen_gpus[0][1].key
+                        gpu_device = chosen_gpus[0][1].device
+                    if progress:
+                        progress(f"{side}: Parallel-Decoding ({' + '.join(multi_engine_decoders)})", 0, 0)
+                elif progress:
                     detail = (f"GPU {selected_candidate or selected_gpu.upper()} angefordert"
                               if selected_gpu else "CPU über FFmpeg")
                     progress(f"{side}: {detail} · Frames direkt auf 32×32 reduziert", 0, 0)
                 decode_started = time.monotonic()
                 try:
-                    hashes = ffmpeg_sample(path, duration, interval, perceptual_hash,
-                                           accel=selected_gpu, device=gpu_device, cancel_event=cancel_event,
-                                           progress=progress, side=side, decode_threads=decode_threads)
+                    if use_multi_engine:
+                        hashes = ffmpeg_sample_multi_engine(
+                            path, duration, interval, perceptual_hash, engines,
+                            cancel_event=cancel_event, progress=progress, side=side,
+                            decode_threads=decode_threads,
+                        )
+                    else:
+                        hashes = ffmpeg_sample(path, duration, interval, perceptual_hash,
+                                               accel=selected_gpu, device=gpu_device, cancel_event=cancel_event,
+                                               progress=progress, side=side, decode_threads=decode_threads)
                 except SamplingBackendError as gpu_exc:
                     if (mode != "auto" or selected_gpu is None or
                             (cancel_event is not None and cancel_event.is_set())):
@@ -231,6 +287,7 @@ def sample_video(path: str, duration: float, interval: float = 0.5,
                     selected_gpu = None
                     selected_candidate = None
                     gpu_device = None
+                    multi_engine_decoders = None
                     hashes = ffmpeg_sample(path, duration, interval, perceptual_hash,
                                            accel=None, device=None, cancel_event=cancel_event,
                                            progress=progress, side=side, decode_threads=decode_threads)
@@ -244,6 +301,7 @@ def sample_video(path: str, duration: float, interval: float = 0.5,
                         status="completed", backend="ffmpeg", requested_hwaccel=mode,
                         selected_decoder=selected_gpu or "software",
                         selected_gpu_candidate=selected_candidate,
+                        multi_engine_decoders=multi_engine_decoders,
                         gpu_hint_used=hinted,
                         gpu_candidates_measured=len(measured_candidates) if benchmark is not None else 0,
                         gpu_preference_scope=video_codec if mode == "auto" else None,
@@ -1262,7 +1320,9 @@ def _align_videos_impl(source_path: str, target_path: str, interval: float = 0.5
                  frame_cache_enabled: bool = True,
                  sampling_workers: int = 1,
                  cpu_threads: int | None = None,
-                 master_sample_cache: FrameSampleCache | None = None) -> AlignmentResult:
+                 master_sample_cache: FrameSampleCache | None = None,
+                 source_audio_ordinal: int | None = None,
+                 target_audio_ordinal: int | None = None) -> AlignmentResult:
     """Map source video time to target/master video time using perceptual frame alignment.
 
     Callers running a batch may pass already-probed metadata to avoid launching
@@ -1319,7 +1379,13 @@ def _align_videos_impl(source_path: str, target_path: str, interval: float = 0.5
     if identity is not None:
         if diagnostic is not None:
             diagnostic.event("method_selected", method="same_timeline")
-        return identity
+        return refine_alignment(
+            identity, source_samples, target_samples, source_info, target_info,
+            source_audio_ordinal=source_audio_ordinal,
+            target_audio_ordinal=target_audio_ordinal,
+            is_same_timeline=True,
+            cancel_event=cancel_event, progress=progress, diagnostic=diagnostic,
+        )
     # Long or short extra segments are not automatically disqualifying. A large
     # duration delta skips the strict same-timestamp fast path above, so first
     # try to locate a genuinely shared episode with a constant shifted timeline.
@@ -1336,7 +1402,13 @@ def _align_videos_impl(source_path: str, target_path: str, interval: float = 0.5
                 diagnostic.event("method_selected", method="long_offset_verified")
             if progress:
                 progress("Gemeinsame Szenen trotz Laufzeitunterschied suchen", 1, 1)
-            return shifted
+            return refine_alignment(
+                shifted, source_samples, target_samples, source_info, target_info,
+                source_audio_ordinal=source_audio_ordinal,
+                target_audio_ordinal=target_audio_ordinal,
+                is_same_timeline=False,
+                cancel_event=cancel_event, progress=progress, diagnostic=diagnostic,
+            )
         if progress:
             progress("Gemeinsame Szenen trotz Laufzeitunterschied suchen", 1, 1)
     started_sequence = time.monotonic()
@@ -1432,6 +1504,14 @@ def _align_videos_impl(source_path: str, target_path: str, interval: float = 0.5
                          source_span_ratio=round(source_span / max(source_info.duration, 0.001), 5),
                          earliest_source_anchor_s=round(min(selected_times), 4) if selected_times else None,
                          latest_source_anchor_s=round(max(selected_times), 4) if selected_times else None)
+    if selected.safe_for_automatic_export:
+        selected = refine_alignment(
+            selected, source_samples, target_samples, source_info, target_info,
+            source_audio_ordinal=source_audio_ordinal,
+            target_audio_ordinal=target_audio_ordinal,
+            is_same_timeline=False,
+            cancel_event=cancel_event, progress=progress, diagnostic=diagnostic,
+        )
     return selected
 
 
@@ -1445,7 +1525,9 @@ def align_videos(source_path: str, target_path: str, interval: float = 0.5,
                  frame_cache_enabled: bool = True,
                  sampling_workers: int = 1,
                  cpu_threads: int | None = None,
-                 master_sample_cache: FrameSampleCache | None = None) -> AlignmentResult:
+                 master_sample_cache: FrameSampleCache | None = None,
+                 source_audio_ordinal: int | None = None,
+                 target_audio_ordinal: int | None = None) -> AlignmentResult:
     """Run visual alignment and always persist bounded per-pair diagnostics.
 
     The diagnostic reporter cannot change the computed result or turn an unsafe
@@ -1467,6 +1549,7 @@ def align_videos(source_path: str, target_path: str, interval: float = 0.5,
             source_path, target_path, interval, progress, cancel_event,
             max_samples, hardware_accel, source_info, target_info, diagnostic,
             frame_cache_enabled, sampling_workers, cpu_threads, master_sample_cache,
+            source_audio_ordinal, target_audio_ordinal,
         )
         selected = next((event["method"] for event in diagnostic.payload["events"]
                          if event.get("event") == "method_selected"), "unknown")

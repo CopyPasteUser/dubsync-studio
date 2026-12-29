@@ -370,6 +370,8 @@ def batch_export_groups(
             attempt["source_episode"] = (f"S{source['group'].season_number:02d}"
                                          f"E{source['group'].episode_number:02d}")
             try:
+                swap_src_override = override_by_path.get(str(Path(source_info.path).resolve()), {})
+                swap_mst_override = override_by_path.get(str(Path(master_info.path).resolve()), {})
                 result = align_videos(
                     source_info.path, master_info.path,
                     interval=interval, cancel_event=cancel_event,
@@ -378,6 +380,8 @@ def batch_export_groups(
                     sampling_workers=sampling_workers,
                     cpu_threads=cpu_threads,
                     source_info=source_info, target_info=master_info,
+                    source_audio_ordinal=_valid_audio_ordinal(source_info, swap_src_override) if source_info.audio else None,
+                    target_audio_ordinal=_valid_audio_ordinal(master_info, swap_mst_override) if master_info.audio else None,
                     progress=lambda phase, current, amount: announce(
                         dst_index - 1, total,
                         f"Inhaltsprüfung {destination['group'].display_name}: {phase} {current}/{amount}"),
@@ -708,6 +712,7 @@ def batch_export_groups(
                          f"Bildmaster: {Path(master).name}")
             master_audio_metadata: dict[int, tuple[str, str]] = {}
             master_override = override_by_path.get(str(Path(master).resolve()), {})
+            master_ordinal: int | None = None
             if master_info.audio:
                 master_ordinal = _valid_audio_ordinal(master_info, master_override)
                 master_stream = master_info.audio[master_ordinal]
@@ -736,6 +741,8 @@ def batch_export_groups(
                     info.path, master, interval=interval,
                     max_samples=max_samples, hardware_accel=hardware_accel,
                 ) if cache_enabled else None
+                track_override = override_by_path.get(str(Path(info.path).resolve()), {})
+                align_src_ordinal = _valid_audio_ordinal(info, track_override) if info.audio else None
                 if result is None:
                     def subprogress(phase, current, amount):
                         announce(index - 1, total, batch_step_message(
@@ -754,6 +761,8 @@ def batch_export_groups(
                         source_info=info_by_path[str(Path(info.path).resolve())],
                         target_info=master_info,
                         master_sample_cache=master_samples,
+                        source_audio_ordinal=align_src_ordinal,
+                        target_audio_ordinal=master_ordinal,
                         batch_context={"position": index, "total": total,
                                        "season": group.season_number,
                                        "episode": group.episode_number},
@@ -765,7 +774,6 @@ def batch_export_groups(
                     journal.finish_attempt(attempt, result)
                     if cache_enabled:
                         cache.put(result)
-                track_override = override_by_path.get(str(Path(info.path).resolve()), {})
                 result = _manual_alignment(result, track_override)
                 if not result.safe_for_automatic_export:
                     # Do not silently skip a difficult episode after only the
@@ -797,6 +805,8 @@ def batch_export_groups(
                             source_info=info_by_path[str(Path(info.path).resolve())],
                             target_info=master_info,
                             master_sample_cache=master_samples,
+                            source_audio_ordinal=align_src_ordinal,
+                            target_audio_ordinal=master_ordinal,
                             batch_context={"position": index, "total": total,
                                            "season": group.season_number,
                                            "episode": group.episode_number},

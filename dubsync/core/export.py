@@ -9,7 +9,7 @@ from typing import Callable
 
 from .models import AlignmentResult, MediaInfo, TrackChoice, validate_timeline_layout
 from .languages import normalize_language_code
-from .audio_filters import delay_filter
+from .audio_filters import delay_filter, tempo_filter
 from .export_process import MuxCancelled, check_cancelled, promote_output, run_mux
 from .probe import probe_media, require_media_tools
 from .subtitle_options import SubtitleError, SubtitleOptions
@@ -82,9 +82,9 @@ def _piecewise_audio_filters(input_index: int, audio_ordinal: int, label: str,
         duration = part.target_end - part.target_start
         fade = min(0.012, duration / 4)
         return [
-            f"[{input_index}:a:{audio_ordinal}]aresample=48000,"
+            f"[{input_index}:a:{audio_ordinal}]aresample=48000:first_pts=0,"
             f"atrim=start={_filter_number(part.source_start)}:end={_filter_number(part.source_end)},"
-            f"asetpts=PTS-STARTPTS,atempo={_filter_number(1.0 / part.slope)},"
+            f"asetpts=PTS-STARTPTS,{tempo_filter(part.slope)}"
             f"atrim=duration={_filter_number(duration)},asetpts=PTS-STARTPTS,"
             f"afade=t=in:st=0:d={_filter_number(fade)},"
             f"afade=t=out:st={_filter_number(duration - fade)}:d={_filter_number(fade)},"
@@ -93,7 +93,7 @@ def _piecewise_audio_filters(input_index: int, audio_ordinal: int, label: str,
         ]
     sources = [f"{label}source{index}" for index in range(count)]
     outputs = [f"{label}part{index}" for index in range(count)]
-    steps = [f"[{input_index}:a:{audio_ordinal}]aresample=48000,asplit={count}"
+    steps = [f"[{input_index}:a:{audio_ordinal}]aresample=48000:first_pts=0,asplit={count}"
              + "".join(f"[{item}]" for item in sources)]
     for index, part in enumerate(active):
         duration = part.target_end - part.target_start
@@ -216,14 +216,13 @@ def export_multilingual(
                                                      align, master_info.duration))
         else:
             slope, offset = align.slope, align.offset
-            tempo = 1.0 / slope
             # Negative offset trims early source audio; positive offset adds silence.
             source_skip = max(0.0, -offset / slope)
             delay_ms = max(0, int(round(offset * 1000.0)))
             chain = (
-                f"[{input_index}:a:{audio_ordinal}]aresample=48000,"
+                f"[{input_index}:a:{audio_ordinal}]aresample=48000:first_pts=0,"
                 f"atrim=start={_filter_number(source_skip)},asetpts=PTS-STARTPTS,"
-                f"atempo={_filter_number(tempo)},"
+                f"{tempo_filter(slope)}"
                 f"{delay_filter(delay_ms)}apad,"
                 f"atrim=duration={_filter_number(master_info.duration)}[{label}]"
             )

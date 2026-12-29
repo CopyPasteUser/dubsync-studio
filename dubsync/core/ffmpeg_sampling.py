@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -123,6 +124,53 @@ def gpu_decode_candidates() -> list[DecoderCandidate]:
     return found[:4]
 
 
+@lru_cache(maxsize=8)
+def ffmpeg_has_filter(name: str) -> bool:
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None or not name:
+        return False
+    try:
+        process = subprocess.run([ffmpeg, "-hide_banner", "-filters"],
+                                 capture_output=True, text=True, timeout=4,
+                                 check=False)
+        if process.returncode != 0:
+            return False
+        token = f" {name} "
+        return any(token in line for line in process.stdout.splitlines())
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _dri_driver_exists(driver: str) -> bool:
+    for base in ("/usr/lib/dri", "/usr/lib64/dri", "/usr/lib/x86_64-linux-gnu/dri"):
+        if Path(base, f"{driver}_drv_video.so").is_file():
+            return True
+    return False
+
+
+def _vaapi_subprocess_env(accel: str | None, device: str | None) -> dict[str, str] | None:
+    """Override LIBVA_DRIVER_NAME per DRM node so hybrid Intel/AMD systems work."""
+    if not sys.platform.startswith("linux") or accel != "vaapi" or not device:
+        return None
+    try:
+        vendor = (Path("/sys/class/drm") / Path(device).name / "device/vendor").read_text(
+            encoding="ascii").strip().lower()
+    except OSError:
+        return None
+    if vendor == "0x8086":
+        driver = "iHD" if _dri_driver_exists("iHD") else ("i965" if _dri_driver_exists("i965") else None)
+    elif vendor == "0x1002":
+        driver = "radeonsi" if _dri_driver_exists("radeonsi") else None
+    else:
+        return None
+    env = dict(os.environ)
+    if driver is not None:
+        env["LIBVA_DRIVER_NAME"] = driver
+    else:
+        env.pop("LIBVA_DRIVER_NAME", None)
+    return env
+
+
 def _capture_command(path: str, interval: float, max_frames: int,
                      accel: str | None, limit_seconds: float | None,
                      device: str | None = None,
@@ -134,6 +182,7 @@ def _capture_command(path: str, interval: float, max_frames: int,
     if accel is not None and accel not in ffmpeg_hardware_accels():
         raise SamplingBackendError(f"FFmpeg unterstützt {accel.upper()} in diesem Build nicht.")
     command = [binary, "-hide_banner", "-nostdin", "-loglevel", "error"]
+    use_vaapi_gpu_scale = False
     if accel:
         command += ["-hwaccel", accel]
         if device is not None:
@@ -143,6 +192,9 @@ def _capture_command(path: str, interval: float, max_frames: int,
             if device not in valid_devices or not os.access(device, os.R_OK | os.W_OK):
                 raise SamplingBackendError("VAAPI-Rendergerät ist nicht erreichbar.")
             command += ["-hwaccel_device", device]
+        if accel == "vaapi" and ffmpeg_has_filter("scale_vaapi"):
+            command += ["-hwaccel_output_format", "vaapi"]
+            use_vaapi_gpu_scale = True
     if decode_threads is not None:
         threads = max(1, int(decode_threads))
     else:
@@ -160,12 +212,17 @@ def _capture_command(path: str, interval: float, max_frames: int,
     command += ["-map", "0:v:0", "-an", "-sn", "-dn"]
     if limit_seconds is not None:
         command += ["-t", f"{limit_seconds:.3f}"]
+    if use_vaapi_gpu_scale:
+        vf = (f"fps=fps=1/{interval:.9f}:start_time=0:round=near,"
+              "scale_vaapi=32:32:format=nv12,hwdownload,format=nv12,format=gray")
+    else:
+        vf = (f"fps=fps=1/{interval:.9f}:start_time=0:round=near,"
+              # Scale in native YUV before grayscale conversion. Converting
+              # each full-resolution frame to gray first wastes memory
+              # bandwidth on pixels that will immediately be discarded.
+              "scale=32:32:flags=area,format=gray")
     command += [
-        "-vf", f"fps=fps=1/{interval:.9f}:start_time=0:round=near,"
-               # Scale in native YUV before grayscale conversion. Converting
-               # each full-resolution frame to gray first wastes memory
-               # bandwidth on pixels that will immediately be discarded.
-               "scale=32:32:flags=area,format=gray",
+        "-vf", vf,
         "-filter_threads", "1", "-frames:v", str(max_frames),
         "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1",
     ]
@@ -229,7 +286,8 @@ def ffmpeg_sample(path: str, duration: float, interval: float,
     try:
         process = subprocess.Popen(command, stdout=subprocess.PIPE,
                                    stderr=log, stdin=subprocess.DEVNULL,
-                                   bufsize=FRAME_SIZE * BATCH_FRAMES)
+                                   bufsize=FRAME_SIZE * BATCH_FRAMES,
+                                   env=_vaapi_subprocess_env(accel, device))
         reader = threading.Thread(target=read_frames, name="dubsync-frame-reader", daemon=True)
         reader.start()
         last_activity = time.monotonic()
@@ -305,7 +363,8 @@ def benchmark_decoder_candidates(path: str, duration: float, interval: float,
                                  candidates: list[DecoderCandidate], cancel_event=None,
                                  seconds: float = 8.0,
                                  probe_starts: tuple[float, ...] = (0.0,),
-                                 decode_threads: int | None = None
+                                 decode_threads: int | None = None,
+                                 min_speed_ratio: float = 0.90
                                  ) -> dict[str, dict[str, float | int | str]]:
     """Compare CPU and every GPU on identical frames, without repeating CPU work.
 
@@ -386,8 +445,9 @@ def benchmark_decoder_candidates(path: str, duration: float, interval: float,
                 raise
             results[name] = {"error": str(exc), "probe_windows": index + 1}
             return False
-        if candidate is not None and round(speed / reference_speeds[index], 3) < .90:
-            results[name] = {"error": "GPU in einem Prüfabschnitt mehr als 10 % langsamer als CPU.",
+        if candidate is not None and round(speed / reference_speeds[index], 3) < min_speed_ratio:
+            pct = int(round((1.0 - min_speed_ratio) * 100))
+            results[name] = {"error": f"GPU in einem Prüfabschnitt mehr als {pct} % langsamer als CPU.",
                              "probe_windows": index + 1}
             return False
         return True
@@ -413,6 +473,161 @@ def benchmark_decoder_candidates(path: str, duration: float, interval: float,
     for candidate in active:
         results[candidate.key] = report(candidate.key)
     return results
+
+
+def parity_verified_decoders(measurements: dict, candidates: list[DecoderCandidate]
+                            ) -> list[tuple[float, DecoderCandidate]]:
+    """Return all parity-verified GPU candidates sorted fastest first."""
+    cpu = measurements.get("cpu", {})
+    cpu_speed = float(cpu.get("samples_per_second", 0))
+    cpu_frames = int(cpu.get("frames", 0))
+    if cpu_frames < 4 or cpu_speed <= 0:
+        return []
+    accepted: list[tuple[float, DecoderCandidate]] = []
+    for candidate in candidates:
+        result = measurements.get(candidate.key, {})
+        speed = float(result.get("samples_per_second", 0))
+        if (speed >= cpu_speed * 0.30 and
+                float(result.get("frame_match_ratio", 0)) >= .95 and
+                int(result.get("median_hamming_to_cpu", 99)) <= 10 and
+                int(result.get("frames", 0)) >= 4 and
+                float(result.get("worst_window_speed_ratio", 1.0)) >= .30 and
+                abs(int(result["frames"]) - cpu_frames) <= 1):
+            accepted.append((speed, candidate))
+    accepted.sort(key=lambda item: item[0], reverse=True)
+    return accepted
+
+
+def ffmpeg_sample_multi_engine(
+    path: str, duration: float, interval: float,
+    fingerprint: Callable[[np.ndarray], int],
+    engines: list[tuple[float, str | None, str | None]],
+    *,
+    cancel_event=None, progress=None, side: str = "Video",
+    stall_timeout: float = 90.0, decode_threads: int | None = None,
+) -> list[tuple[float, int]]:
+    """Decode contiguous sample-grid slices across multiple CPU/GPU engines in parallel."""
+    if len(engines) < 2:
+        accel, device = (engines[0][1], engines[0][2]) if engines else (None, None)
+        return ffmpeg_sample(path, duration, interval, fingerprint,
+                             accel=accel, device=device, cancel_event=cancel_event,
+                             progress=progress, side=side, stall_timeout=stall_timeout,
+                             decode_threads=decode_threads)
+    n_total = max(1, int(math.ceil(duration / interval)))
+    active = list(engines)
+    while len(active) >= 2 and n_total < 10 * len(active):
+        active.sort(key=lambda item: item[0], reverse=True)
+        active.pop()
+    if len(active) < 2:
+        return ffmpeg_sample(path, duration, interval, fingerprint,
+                             accel=active[0][1], device=active[0][2],
+                             cancel_event=cancel_event, progress=progress,
+                             side=side, stall_timeout=stall_timeout,
+                             decode_threads=decode_threads)
+
+    weights = [max(0.1, float(speed)) for speed, _, _ in active]
+    total_w = sum(weights)
+    counts = [max(10, int(round(n_total * w / total_w))) for w in weights]
+    counts[-1] = max(10, n_total - sum(counts[:-1]))
+    while sum(counts) > n_total:
+        largest = max(range(len(counts)), key=lambda idx: counts[idx])
+        if counts[largest] <= 10:
+            break
+        counts[largest] -= 1
+    if sum(counts) != n_total:
+        counts[-1] += n_total - sum(counts)
+
+    chunks: list[tuple[int, int, int, str | None, str | None, bool]] = []
+    cursor = 0
+    for chunk_idx, (count, (_speed, accel, device)) in enumerate(zip(counts, active)):
+        end = cursor + count
+        chunks.append((chunk_idx, cursor, end, accel, device, chunk_idx == len(active) - 1))
+        cursor = end
+
+    gpu_count = sum(1 for _, accel, _ in active if accel is not None)
+    cpu_base = decode_threads if decode_threads is not None else _cpu_count()
+    cpu_threads = max(1, cpu_base - gpu_count)
+
+    class _SharedStop:
+        def __init__(self, external, local: threading.Event):
+            self.external = external
+            self.local = local
+
+        def is_set(self) -> bool:
+            return self.local.is_set() or (self.external is not None and self.external.is_set())
+
+    local_stop = threading.Event()
+    stop = _SharedStop(cancel_event, local_stop)
+    progress_lock = threading.Lock()
+    done_frames = 0
+
+    def run_chunk(spec):
+        nonlocal done_frames
+        chunk_idx, idx0, idx1, accel, device, is_last = spec
+        start_s = round(idx0 * interval, 6)
+        expected = idx1 - idx0
+        limit_s = None if is_last else (expected + 0.5) * interval
+        reported = 0
+
+        def on_prog(_side: str, cur: int, _tot: int) -> None:
+            nonlocal done_frames, reported
+            if progress is None:
+                return
+            delta = cur - reported
+            if delta <= 0:
+                return
+            reported = cur
+            with progress_lock:
+                done_frames += delta
+                progress(side, min(done_frames, n_total), n_total)
+
+        threads = cpu_threads if accel is None else None
+        try:
+            frames = ffmpeg_sample(
+                path, duration, interval, fingerprint,
+                accel=accel, device=device, start_seconds=start_s,
+                limit_seconds=limit_s, cancel_event=stop,
+                progress=on_prog if progress else None, side=side,
+                stall_timeout=stall_timeout, decode_threads=threads,
+            )
+        except SamplingBackendError:
+            if accel is None or stop.is_set():
+                raise
+            # Retry only the failed GPU slice on CPU instead of restarting the full video.
+            frames = ffmpeg_sample(
+                path, duration, interval, fingerprint,
+                accel=None, device=None, start_seconds=start_s,
+                limit_seconds=limit_s, cancel_event=stop,
+                progress=None, side=side, stall_timeout=stall_timeout,
+                decode_threads=cpu_threads,
+            )
+        if not is_last:
+            frames = frames[:expected]
+        return chunk_idx, [(round((idx0 + j) * interval, 6), val) for j, (_, val) in enumerate(frames)]
+
+    pieces: dict[int, list[tuple[float, int]]] = {}
+    with ThreadPoolExecutor(max_workers=len(chunks), thread_name_prefix="dubsync-multi") as executor:
+        futures = [executor.submit(run_chunk, spec) for spec in chunks]
+        try:
+            for future in as_completed(futures):
+                chunk_idx, items = future.result()
+                pieces[chunk_idx] = items
+        except BaseException:
+            local_stop.set()
+            raise
+
+    combined: list[tuple[float, int]] = []
+    last_t = -1.0
+    for chunk_idx in range(len(chunks)):
+        for ts, val in pieces[chunk_idx]:
+            if ts > last_t:
+                combined.append((ts, val))
+                last_t = ts
+    if len(combined) < 4:
+        raise SamplingBackendError("Zu wenige FFmpeg-Samples für einen belastbaren Abgleich.")
+    if progress:
+        progress(side, len(combined), len(combined))
+    return combined
 
 
 def choose_verified_decoder(measurements: dict, candidates: list[DecoderCandidate]

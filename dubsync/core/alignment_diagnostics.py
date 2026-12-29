@@ -128,6 +128,8 @@ def summarize_diagnostic(payload: dict[str, Any]) -> str:
                         isinstance(stage.get("decode_seconds"), (int, float))):
                     lines.append(f"  GPU-Prüfung {stage['gpu_benchmark_seconds']:.3f}s · "
                                  f"vollständige Decodierung {stage['decode_seconds']:.3f}s")
+                if stage.get("multi_engine_decoders"):
+                    lines.append("  Parallel-Decoder: " + " + ".join(str(x) for x in stage["multi_engine_decoders"]))
             else:
                 lines.append(f"{label}: {stage.get('status', 'unbekannt')} · {stage.get('frames_grabbed', '?')} Frames gelesen · "
                              f"{stage.get('samples_collected', '?')} Bildproben · letzte Position "
@@ -159,6 +161,18 @@ def summarize_diagnostic(payload: dict[str, Any]) -> str:
     else:
         lines.extend(["", "Verfahren: " + str(decision.get("method", "?")),
                       "Versatz: " + str(decision.get("offset_s", "?")) + " s"])
+        refinement = stages.get("fine_refinement")
+        if isinstance(refinement, dict) and refinement.get("status") == "applied":
+            method_label = str(refinement.get("method", "audio"))
+            if method_label == "piecewise_audio":
+                lines.append("Feinabgleich: abschnittsweise per Audio verfeinert.")
+            else:
+                lines.append(
+                    f"Feinabgleich ({method_label}): "
+                    f"Versatz {refinement.get('refined_offset_s', '?')} s · "
+                    f"Zeitfaktor {refinement.get('refined_slope', '?')} · "
+                    f"Restfehler {refinement.get('rms_ms', '?')} ms"
+                )
         piecewise = stages.get("piecewise_fit")
         if isinstance(piecewise, dict) and piecewise.get("segments"):
             lines.append(f"Abschnittsweise korrigiert: {len(piecewise['segments'])} unabhängig bestätigte Zeitbereiche.")
