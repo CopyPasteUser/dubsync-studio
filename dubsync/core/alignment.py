@@ -247,9 +247,15 @@ def sample_video(path: str, duration: float, interval: float = 0.5,
                                  (video_codec or "").lower() in {"h264", "hevc", "h265"})
                     # On fast desktop CPUs, 6-12s of 720p H.264 finishes in ~240ms,
                     # so VAAPI context init dominates short probe timings.
-                    min_probe = 30.0 if long_h26x else interval * 5.0
-                    probe_starts = ((0.0, duration * .48, duration * .80)
-                                    if long_h26x else (0.0,))
+                    if long_h26x and hinted:
+                        min_probe = 15.0
+                        probe_starts = (duration * 0.25,)
+                    elif long_h26x:
+                        min_probe = 20.0
+                        probe_starts = (0.0, duration * .48, duration * .80)
+                    else:
+                        min_probe = interval * 5.0
+                        probe_starts = (0.0,)
                     max_probe = max(base_probe, duration * (0.18 if long_h26x else 0.45))
                     probe_seconds = min(max_probe, max(base_probe, min_probe))
                     probe_started = time.monotonic()

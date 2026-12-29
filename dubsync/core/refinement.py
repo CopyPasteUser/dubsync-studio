@@ -18,17 +18,21 @@ original alignment result is returned unchanged.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
 import math
 import os
 import shutil
 import subprocess
+import threading
 import time
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from .models import AlignmentResult, Anchor, MediaInfo, TimelineSegment, validate_timeline_layout
+from .network import is_network_path
+from .performance import _cpu_count
 from .probe import MediaToolError, choose_default_audio
 
 if TYPE_CHECKING:
@@ -435,6 +439,15 @@ def _plan_audio_windows(
     return starts, width
 
 
+class _SharedCancelEvent:
+    def __init__(self, external, local: threading.Event):
+        self._external = external
+        self._local = local
+
+    def is_set(self) -> bool:
+        return self._local.is_set() or (self._external is not None and self._external.is_set())
+
+
 def _measure_audio_windows(
     ffmpeg: str, source_path: str, target_path: str,
     src_ord: int, tgt_ord: int,
@@ -446,34 +459,64 @@ def _measure_audio_windows(
     if plan is None:
         return [], 0.0
     starts, width = plan
-    buffers: list[dict[str, Any]] = []
-    for t_src in starts:
-        _check_cancelled(cancel_event)
+    specs: list[tuple[int, float, float, float, float]] = []
+    for idx, t_src in enumerate(starts):
         t_tgt_pred = coarse_slope * t_src + coarse_offset
         t_tgt_win_start = max(0.0, t_tgt_pred - search_margin)
         t_tgt_win_end = min(target_duration, t_tgt_pred + width * coarse_slope + search_margin)
         if t_tgt_win_end - t_tgt_win_start < width * 0.5:
             continue
+        specs.append((idx, t_src, t_tgt_win_start, t_tgt_win_end, t_tgt_pred))
+    if not specs:
+        return [], width
+
+    def fetch_pair(spec: tuple[int, float, float, float, float], stop_ev) -> tuple[int, dict[str, Any] | None]:
+        idx, t_src, t_tgt_win_start, t_tgt_win_end, t_tgt_pred = spec
+        _check_cancelled(stop_ev)
         src_pcm = _extract_audio_window(
             ffmpeg, source_path, src_ord, t_src, t_src + width,
-            cancel_event=cancel_event,
+            cancel_event=stop_ev,
         )
         if len(src_pcm) < _AUDIO_SR:
-            continue
+            return idx, None
         tgt_pcm = _extract_audio_window(
             ffmpeg, target_path, tgt_ord, t_tgt_win_start, t_tgt_win_end,
-            cancel_event=cancel_event,
+            cancel_event=stop_ev,
         )
         if len(tgt_pcm) <= len(src_pcm) // 2:
-            continue
-        buffers.append({
+            return idx, None
+        return idx, {
             "t_src": t_src,
             "t_tgt_win_start": t_tgt_win_start,
             "t_tgt_pred": t_tgt_pred,
             "src_pcm": src_pcm,
             "tgt_pcm": tgt_pcm,
-        })
-    return buffers, width
+        }
+
+    workers = (1 if (is_network_path(source_path) or is_network_path(target_path))
+               else min(6, len(specs), max(1, _cpu_count() - 1)))
+    if workers <= 1:
+        buffers: list[dict[str, Any]] = []
+        for spec in specs:
+            _idx, item = fetch_pair(spec, cancel_event)
+            if item is not None:
+                buffers.append(item)
+        return buffers, width
+
+    local_stop = threading.Event()
+    stop_ev = _SharedCancelEvent(cancel_event, local_stop)
+    collected: dict[int, dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="dubsync-refine-aud") as ex:
+        futures = [ex.submit(fetch_pair, spec, stop_ev) for spec in specs]
+        try:
+            for fut in as_completed(futures):
+                idx, item = fut.result()
+                if item is not None:
+                    collected[idx] = item
+        except BaseException:
+            local_stop.set()
+            raise
+    return [collected[i] for i in sorted(collected)], width
 
 
 def _fit_from_audio_buffers(
@@ -615,20 +658,49 @@ def _refine_visual_dense(
     if len(starts) < 3:
         return None
 
-    points: list[tuple[float, float, float, float]] = []
-    for t_src in starts:
-        _check_cancelled(cancel_event)
+    specs: list[tuple[int, float, float, float, float]] = []
+    for idx, t_src in enumerate(starts):
         t_tgt_pred = result.slope * t_src + result.offset
         t_tgt_win_start = max(0.0, t_tgt_pred - search_margin)
         t_tgt_win_end = min(result.target_duration, t_tgt_pred + width * result.slope + search_margin)
         if t_tgt_win_end - t_tgt_win_start < width + 0.5:
             continue
+        specs.append((idx, t_src, t_tgt_win_start, t_tgt_win_end, t_tgt_pred))
+    if not specs:
+        return None
+
+    def fetch_visual(spec: tuple[int, float, float, float, float], stop_ev):
+        idx, t_src, t_tgt_win_start, t_tgt_win_end, t_tgt_pred = spec
+        _check_cancelled(stop_ev)
         src_hashes, src_diffs = _extract_visual_window(
-            ffmpeg, result.source_path, t_src, t_src + width, cancel_event=cancel_event,
+            ffmpeg, result.source_path, t_src, t_src + width, cancel_event=stop_ev,
         )
         tgt_hashes, tgt_diffs = _extract_visual_window(
-            ffmpeg, result.target_path, t_tgt_win_start, t_tgt_win_end, cancel_event=cancel_event,
+            ffmpeg, result.target_path, t_tgt_win_start, t_tgt_win_end, cancel_event=stop_ev,
         )
+        return idx, t_src, t_tgt_win_start, t_tgt_pred, src_hashes, src_diffs, tgt_hashes, tgt_diffs
+
+    workers = (1 if (is_network_path(result.source_path) or is_network_path(result.target_path))
+               else min(4, len(specs), max(1, _cpu_count() - 1)))
+    if workers <= 1:
+        extracted = [fetch_visual(spec, cancel_event) for spec in specs]
+    else:
+        local_stop = threading.Event()
+        stop_ev = _SharedCancelEvent(cancel_event, local_stop)
+        collected: dict[int, tuple] = {}
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="dubsync-refine-vis") as ex:
+            futures = [ex.submit(fetch_visual, spec, stop_ev) for spec in specs]
+            try:
+                for fut in as_completed(futures):
+                    row = fut.result()
+                    collected[row[0]] = row
+            except BaseException:
+                local_stop.set()
+                raise
+        extracted = [collected[i] for i in sorted(collected)]
+
+    points: list[tuple[float, float, float, float]] = []
+    for _idx, t_src, t_tgt_win_start, t_tgt_pred, src_hashes, src_diffs, tgt_hashes, tgt_diffs in extracted:
         n_s, n_t = len(src_hashes), len(tgt_hashes)
         if n_s < 16 or n_t <= n_s + 4:
             continue

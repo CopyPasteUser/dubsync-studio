@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import logging
+import math
 import os
+import subprocess
 import tempfile
+import threading
 import uuid
 from pathlib import Path
 from typing import Callable
@@ -11,10 +15,18 @@ from .models import AlignmentResult, MediaInfo, TrackChoice, validate_timeline_l
 from .languages import normalize_language_code
 from .audio_filters import delay_filter, tempo_filter
 from .export_process import MuxCancelled, check_cancelled, promote_output, run_mux
+from .network import is_network_path
+from .performance import _cpu_count
 from .probe import probe_media, require_media_tools
 from .subtitle_options import SubtitleError, SubtitleOptions
 
 Progress = Callable[[int, str], None]
+
+_STREAM_COPY_AUDIO_CODECS = frozenset({"aac", "ac3", "eac3", "opus", "dts", "mp3", "vorbis"})
+_PARALLEL_AAC_SR = 48000
+_PARALLEL_AAC_FRAME_SAMPLES = 1024
+_PARALLEL_AAC_LEAD_FRAMES = 8
+_PARALLEL_AAC_PRIMING_FRAMES = 1
 
 
 class ExportError(RuntimeError):
@@ -22,7 +34,8 @@ class ExportError(RuntimeError):
 
 
 def _verify_mux_output(master: MediaInfo, checked: MediaInfo, added_audio: int,
-                       *, added_subtitles: int = 0) -> None:
+                       *, added_subtitles: int = 0,
+                       expected_added_codecs: list[str] | None = None) -> None:
     """Reject missing or changed copied streams before promoting the output."""
     if checked.video_streams != 1:
         raise ExportError("Exportprüfung fehlgeschlagen: genau ein Master-Videostream erwartet.")
@@ -45,8 +58,16 @@ def _verify_mux_output(master: MediaInfo, checked: MediaInfo, added_audio: int,
             raise ExportError("Exportprüfung fehlgeschlagen: bestehender Audio-Codec wurde verändert.")
         if source.channels and output.channels != source.channels:
             raise ExportError("Exportprüfung fehlgeschlagen: bestehendes Audiokanal-Layout wurde verändert.")
-    if any(stream.codec_name != "aac" for stream in checked.audio[master.audio_streams:]):
-        raise ExportError("Exportprüfung fehlgeschlagen: neue Audiospur hat einen unerwarteten Codec.")
+    added_streams = checked.audio[master.audio_streams:]
+    if expected_added_codecs is None:
+        if any(stream.codec_name != "aac" for stream in added_streams):
+            raise ExportError("Exportprüfung fehlgeschlagen: neue Audiospur hat einen unerwarteten Codec.")
+    else:
+        if len(expected_added_codecs) != added_audio or any(
+            stream.codec_name != expected
+            for stream, expected in zip(added_streams, expected_added_codecs)
+        ):
+            raise ExportError("Exportprüfung fehlgeschlagen: neue Audiospur hat einen unerwarteten Codec.")
     if checked.subtitle_streams != master.subtitle_streams + added_subtitles:
         raise ExportError("Exportprüfung fehlgeschlagen: Untertitelspuren fehlen.")
     output_subtitles = [s for s in checked.streams if s.codec_type == "subtitle"]
@@ -111,6 +132,181 @@ def _piecewise_audio_filters(input_index: int, audio_ordinal: int, label: str,
                  + f"amix=inputs={count}:duration=longest:normalize=0,"
                    f"apad,atrim=duration={_filter_number(master_duration)}[{label}]")
     return steps
+
+
+def _can_stream_copy_track(align: AlignmentResult, src_info: MediaInfo,
+                           audio_ordinal: int, master_duration: float) -> bool:
+    """Return True when a track can be muxed losslessly without re-encoding."""
+    if align.segments:
+        return False
+    if abs(align.slope - 1.0) * master_duration > 0.015:
+        return False
+    if not (0 <= audio_ordinal < len(src_info.audio)):
+        return False
+    if src_info.audio[audio_ordinal].codec_name not in _STREAM_COPY_AUDIO_CODECS:
+        return False
+    raw_start = src_info.audio[audio_ordinal].raw.get("start_time")
+    if raw_start is not None:
+        try:
+            if abs(float(raw_start)) > 0.010:
+                return False
+        except (TypeError, ValueError):
+            return False
+    if src_info.duration <= 0 or (src_info.duration + align.offset) < master_duration - 2.0:
+        return False
+    if abs(align.offset) >= master_duration * 0.5:
+        return False
+    return True
+
+
+def _strip_adts_frames(data: bytes, skip_n: int, keep_n: int) -> tuple[bytes, int]:
+    """Extract an exact range of raw ADTS AAC frames."""
+    pos = 0
+    end = len(data)
+    out = bytearray()
+    idx = 0
+    kept = 0
+    while pos + 7 <= end and kept < keep_n:
+        if data[pos] != 0xFF or (data[pos + 1] & 0xF0) != 0xF0:
+            raise RuntimeError(f"Ungültiger ADTS-Sync bei Byte {pos}.")
+        flen = ((data[pos + 3] & 0x03) << 11) | (data[pos + 4] << 3) | ((data[pos + 5] & 0xE0) >> 5)
+        if flen < 7 or pos + flen > end:
+            break
+        if idx >= skip_n:
+            out.extend(data[pos:pos + flen])
+            kept += 1
+        pos += flen
+        idx += 1
+    return bytes(out), kept
+
+
+def _run_cancellable_bytes(cmd: list[str], stop_event) -> bytes:
+    if stop_event.is_set():
+        raise MuxCancelled("Export wurde abgebrochen.")
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+    )
+    try:
+        while True:
+            if stop_event.is_set():
+                raise MuxCancelled("Export wurde abgebrochen.")
+            try:
+                out, err = proc.communicate(timeout=0.1)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        if proc.returncode != 0:
+            detail = err.decode("utf-8", errors="replace").strip()[-300:]
+            raise RuntimeError(f"Paralleles AAC-Encoding fehlgeschlagen: {detail or proc.returncode}")
+        return out
+    except BaseException:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.communicate(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+        raise
+
+
+def _encode_parallel_aac(
+    ffmpeg: str, source: str, audio_ordinal: int,
+    align: AlignmentResult, master_duration: float,
+    bitrate_kbps: int, out_path: Path, *,
+    cancel_event=None,
+    progress_cb: Callable[[int, int], None] | None = None,
+) -> None:
+    """Encode an affine-aligned AAC track across multiple cores with frame-exact stitching."""
+    sr = _PARALLEL_AAC_SR
+    frame_samples = _PARALLEL_AAC_FRAME_SAMPLES
+    lead_frames = _PARALLEL_AAC_LEAD_FRAMES
+    priming_frames = _PARALLEL_AAC_PRIMING_FRAMES
+    total_frames = int(math.ceil(master_duration * sr / frame_samples))
+    max_workers = 2 if is_network_path(source) else min(6, max(2, _cpu_count() - 2))
+    n_chunks = min(max_workers, max(2, total_frames // 200))
+    frames_per_chunk = total_frames // n_chunks
+    slope, offset = float(align.slope), float(align.offset)
+
+    class _Stop:
+        def __init__(self, ext, loc: threading.Event):
+            self.ext = ext
+            self.loc = loc
+
+        def is_set(self) -> bool:
+            return self.loc.is_set() or (self.ext is not None and self.ext.is_set())
+
+    local_stop = threading.Event()
+    stop = _Stop(cancel_event, local_stop)
+    prog_lock = threading.Lock()
+    done_count = 0
+
+    def render_chunk(ci: int) -> tuple[int, bytes]:
+        nonlocal done_count
+        f0 = ci * frames_per_chunk
+        f1 = total_frames if ci == n_chunks - 1 else (ci + 1) * frames_per_chunk
+        want_frames = f1 - f0
+        lead = lead_frames if ci > 0 else 0
+        t_pre = max(0.0, (f0 - lead) * frame_samples / sr)
+        t_end = f1 * frame_samples / sr
+        s_pre = (t_pre - offset) / slope
+        s_end = (t_end - offset) / slope + 0.30
+        delay_ms = max(0.0, -s_pre * slope * 1000.0)
+        s_trim_start = max(0.0, s_pre)
+        seek = 0.0 if s_trim_start <= 2.5 else max(0.0, s_trim_start - 2.0)
+        # Provide tail padding so FFmpeg flushes every requested AAC frame.
+        need_out_dur = (want_frames + lead + priming_frames + 3) * frame_samples / sr
+        cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-v", "error"]
+        if seek > 0.0:
+            cmd += ["-ss", f"{seek:.3f}", "-copyts"]
+            af_pre = (
+                f"atrim=start={_filter_number(s_trim_start)}:"
+                f"end={_filter_number(max(s_trim_start + 0.1, s_end))},"
+                f"asetpts=PTS-STARTPTS,aresample={sr}"
+            )
+        else:
+            af_pre = (
+                f"aresample={sr}:first_pts=0,"
+                f"atrim=start={_filter_number(s_trim_start)}:"
+                f"end={_filter_number(max(s_trim_start + 0.1, s_end))},"
+                "asetpts=PTS-STARTPTS"
+            )
+        af = (
+            f"{af_pre},{tempo_filter(slope)}"
+            f"{delay_filter(int(round(delay_ms)))}"
+            f"apad,atrim=duration={_filter_number(need_out_dur)}"
+        )
+        cmd += [
+            "-i", source, "-vn", "-sn", "-dn", "-map", f"0:a:{audio_ordinal}",
+            "-af", af, "-c:a", "aac", "-aac_coder", "fast",
+            "-b:a", f"{bitrate_kbps}k", "-f", "adts", "pipe:1",
+        ]
+        raw = _run_cancellable_bytes(cmd, stop)
+        skip_n = priming_frames + lead
+        stripped, kept = _strip_adts_frames(raw, skip_n, want_frames)
+        if kept != want_frames or not stripped:
+            raise RuntimeError(f"AAC-Segment {ci} unvollständig ({kept}/{want_frames} Frames).")
+        if progress_cb is not None:
+            with prog_lock:
+                done_count += 1
+                progress_cb(done_count, n_chunks)
+        return ci, stripped
+
+    parts: dict[int, bytes] = {}
+    with ThreadPoolExecutor(max_workers=n_chunks, thread_name_prefix="dubsync-aac") as ex:
+        futures = [ex.submit(render_chunk, ci) for ci in range(n_chunks)]
+        try:
+            for fut in as_completed(futures):
+                ci, payload = fut.result()
+                parts[ci] = payload
+        except BaseException:
+            local_stop.set()
+            raise
+
+    check_cancelled(cancel_event)
+    with open(out_path, "wb") as stream:
+        for ci in range(n_chunks):
+            stream.write(parts[ci])
 
 
 def export_multilingual(
@@ -190,7 +386,13 @@ def export_multilingual(
     input_args = ["-i", str(master)]
     filters: list[str] = []
     metadata_args: list[str] = []
+    track_maps: list[str] = []
+    encode_indices: list[int] = []
+    expected_added_codecs: list[str] = []
     master_audio_count = len(master_info.audio)
+    next_input_index = 1
+    parallel_audio_dir: tempfile.TemporaryDirectory | None = None
+    subtitle_directory = None
 
     # Optional user-defined label for a master audio stream. The master file itself
     # remains untouched; metadata is only rewritten in the new MKV container.
@@ -204,44 +406,102 @@ def export_multilingual(
         if safe_title:
             metadata_args.extend([f"-metadata:s:a:{ordinal}", f"title={safe_title}"])
 
-    for index, track in enumerate(selected):
-        source = str(Path(track.path).expanduser().resolve())
-        input_index = index + 1
-        input_args.extend(["-i", source])
-        align = track.alignment
-        audio_ordinal = max(0, int(track.audio_ordinal))
-        label = f"dub{index}"
-        if align.segments:
-            filters.extend(_piecewise_audio_filters(input_index, audio_ordinal, label,
-                                                     align, master_info.duration))
-        else:
-            slope, offset = align.slope, align.offset
-            # Negative offset trims early source audio; positive offset adds silence.
-            source_skip = max(0.0, -offset / slope)
-            delay_ms = max(0, int(round(offset * 1000.0)))
-            chain = (
-                f"[{input_index}:a:{audio_ordinal}]aresample=48000:first_pts=0,"
-                f"atrim=start={_filter_number(source_skip)},asetpts=PTS-STARTPTS,"
-                f"{tempo_filter(slope)}"
-                f"{delay_filter(delay_ms)}apad,"
-                f"atrim=duration={_filter_number(master_info.duration)}[{label}]"
-            )
-            filters.append(chain)
-
-        out_audio_index = master_audio_count + index
-        language = _language_code(track.language)
-        title = (track.title or Path(source).stem).replace("\n", " ").replace("\r", " ")[:180]
-        metadata_args.extend([
-            f"-metadata:s:a:{out_audio_index}", f"language={language}",
-            f"-metadata:s:a:{out_audio_index}", f"title={title}",
-            f"-disposition:a:{out_audio_index}", "0",
-        ])
-
-    # Das Mastervideo bleibt kopiert. Vorhandene Master-Audios und Untertitel werden
-    # ebenfalls kopiert; nur die neu synchronisierten Audiospuren werden neu codiert.
-    command = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-v", "warning", "-progress", "pipe:1", "-nostats"]
-    subtitle_directory = None
     try:
+        for index, track in enumerate(selected):
+            check_cancelled(cancel_event)
+            source = str(Path(track.path).expanduser().resolve())
+            input_index = next_input_index
+            next_input_index += 1
+            align = track.alignment
+            audio_ordinal = max(0, int(track.audio_ordinal))
+            out_audio_index = master_audio_count + index
+            label = f"dub{index}"
+            src_info = probe_media(source)
+
+            if _can_stream_copy_track(align, src_info, audio_ordinal, master_info.duration):
+                if align.offset >= -0.005:
+                    if align.offset >= 0.001:
+                        input_args.extend(["-itsoffset", f"{align.offset:.6f}"])
+                    if (src_info.duration + max(0.0, align.offset)) > master_info.duration + 1.5:
+                        trim_len = max(0.1, master_info.duration - max(0.0, align.offset))
+                        input_args.extend(["-t", f"{trim_len:.6f}"])
+                    input_args.extend(["-i", source])
+                else:
+                    input_args.extend(["-ss", f"{-align.offset:.6f}"])
+                    if (src_info.duration + align.offset) > master_info.duration + 1.5:
+                        input_args.extend(["-t", f"{master_info.duration:.6f}"])
+                    input_args.extend(["-i", source])
+                track_maps.append(f"{input_index}:a:{audio_ordinal}")
+                expected_added_codecs.append(src_info.audio[audio_ordinal].codec_name)
+                if progress:
+                    progress(min(90, int(80 * (index + 1) / max(1, len(selected)))),
+                             "Audiospur verlustfrei per Stream-Copy einbinden …")
+            else:
+                used_parallel = False
+                if (not align.segments
+                        and master_info.duration >= 60.0
+                        and abs(align.offset) < master_info.duration * 0.25
+                        and _cpu_count() >= 4):
+                    if parallel_audio_dir is None:
+                        parallel_audio_dir = tempfile.TemporaryDirectory(prefix="dubsync-aac-")
+                    aac_file = Path(parallel_audio_dir.name) / f"dub{index}.aac"
+                    try:
+                        if progress:
+                            progress(0, "Paralleles Multi-Core-AAC-Encoding …")
+                        _encode_parallel_aac(
+                            ffmpeg, source, audio_ordinal, align,
+                            master_info.duration, audio_bitrate_kbps, aac_file,
+                            cancel_event=cancel_event,
+                            progress_cb=(
+                                lambda done, tot: progress(
+                                    min(85, int(85 * done / max(1, tot))),
+                                    f"Paralleles AAC-Encoding ({done}/{tot}) …",
+                                )
+                            ) if progress else None,
+                        )
+                        input_args.extend(["-i", str(aac_file)])
+                        track_maps.append(f"{input_index}:a:0")
+                        expected_added_codecs.append("aac")
+                        used_parallel = True
+                    except MuxCancelled:
+                        raise
+                    except Exception as exc:
+                        logging.getLogger("dubsync").warning(
+                            "Paralleles AAC-Encoding fehlgeschlagen, nutze Standardpfad: %s", exc
+                        )
+                if not used_parallel:
+                    input_args.extend(["-i", source])
+                    if align.segments:
+                        filters.extend(_piecewise_audio_filters(input_index, audio_ordinal, label,
+                                                                 align, master_info.duration))
+                    else:
+                        slope, offset = align.slope, align.offset
+                        # Negative offset trims early source audio; positive offset adds silence.
+                        source_skip = max(0.0, -offset / slope)
+                        delay_ms = max(0, int(round(offset * 1000.0)))
+                        chain = (
+                            f"[{input_index}:a:{audio_ordinal}]aresample=48000:first_pts=0,"
+                            f"atrim=start={_filter_number(source_skip)},asetpts=PTS-STARTPTS,"
+                            f"{tempo_filter(slope)}"
+                            f"{delay_filter(delay_ms)}apad,"
+                            f"atrim=duration={_filter_number(master_info.duration)}[{label}]"
+                        )
+                        filters.append(chain)
+                    track_maps.append(f"[{label}]")
+                    encode_indices.append(out_audio_index)
+                    expected_added_codecs.append("aac")
+
+            language = _language_code(track.language)
+            title = (track.title or Path(source).stem).replace("\n", " ").replace("\r", " ")[:180]
+            metadata_args.extend([
+                f"-metadata:s:a:{out_audio_index}", f"language={language}",
+                f"-metadata:s:a:{out_audio_index}", f"title={title}",
+                f"-disposition:a:{out_audio_index}", "0",
+            ])
+
+        # Das Mastervideo bleibt kopiert. Vorhandene Master-Audios und Untertitel werden
+        # ebenfalls kopiert; nur neu zu synchronisierende Spuren werden codiert.
+        command = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-v", "warning", "-progress", "pipe:1", "-nostats"]
         if include_subtitles:
             from .subtitles import prepare_subtitles
 
@@ -252,21 +512,31 @@ def export_multilingual(
                                          Path(subtitle_directory.name), ffmpeg, cancel_event,
                                          progress=(lambda message: progress(0, message)) if progress else None)
             input_args.extend(["-i", str(captions)])
+    except MuxCancelled as exc:
+        if subtitle_directory is not None:
+            subtitle_directory.cleanup()
+        if parallel_audio_dir is not None:
+            parallel_audio_dir.cleanup()
+        raise ExportError(str(exc)) from exc
     except (SubtitleError, OSError) as exc:
         if subtitle_directory is not None:
             subtitle_directory.cleanup()
+        if parallel_audio_dir is not None:
+            parallel_audio_dir.cleanup()
         raise ExportError(f"Untertitel konnten nicht vorbereitet werden: {exc}") from exc
     except BaseException:
         if subtitle_directory is not None:
             subtitle_directory.cleanup()
+        if parallel_audio_dir is not None:
+            parallel_audio_dir.cleanup()
         raise
 
     command += input_args
     command += ["-map", "0:v:0", "-map", "0:a?", "-map", "0:s?", "-map", "0:t?"]
-    for index in range(len(selected)):
-        command += ["-map", f"[{f'dub{index}'}]"]
+    for spec in track_maps:
+        command += ["-map", spec]
     if include_subtitles:
-        command += ["-map", f"{len(selected) + 1}:s:0"]
+        command += ["-map", f"{next_input_index}:s:0"]
     command += ["-map_metadata", "0", "-map_chapters", "0", "-c:v", "copy",
                 "-c:a", "copy", "-c:s", "copy", "-c:t", "copy"]
     if include_subtitles:
@@ -274,8 +544,7 @@ def export_multilingual(
                     f"language={_language_code(subtitle_options.language)}",
                     f"-metadata:s:s:{master_info.subtitle_streams}", "title=Untertitel",
                     f"-disposition:s:{master_info.subtitle_streams}", "0"]
-    for index in range(len(selected)):
-        output_audio_index = master_audio_count + index
+    for output_audio_index in encode_indices:
         command += [f"-c:a:{output_audio_index}", "aac",
                     f"-aac_coder:a:{output_audio_index}", "fast",
                     f"-b:a:{output_audio_index}", f"{audio_bitrate_kbps}k"]
@@ -316,7 +585,9 @@ def export_multilingual(
         if progress:
             progress(98, "Prüfe exportierte Datei …")
         checked = probe_media(str(temporary))
-        _verify_mux_output(master_info, checked, len(selected), added_subtitles=int(include_subtitles))
+        _verify_mux_output(master_info, checked, len(selected),
+                           added_subtitles=int(include_subtitles),
+                           expected_added_codecs=expected_added_codecs)
 
         check_cancelled(cancel_event)
         try:
@@ -338,6 +609,8 @@ def export_multilingual(
     finally:
         if subtitle_directory is not None:
             subtitle_directory.cleanup()
+        if parallel_audio_dir is not None:
+            parallel_audio_dir.cleanup()
         if temporary.exists():
             try:
                 temporary.unlink()
