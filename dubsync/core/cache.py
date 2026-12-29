@@ -233,7 +233,7 @@ class AlignmentCache:
         value = {
             "source": self._sig(source), "target": self._sig(target),
             "interval": float(interval), "max_samples": int(max_samples),
-            "hardware_accel": hardware_accel, "version": 4,
+            "hardware_accel": hardware_accel, "version": 5,
         }
         return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
